@@ -59,7 +59,7 @@ The generator page needs the minified `qrcode.js` library (davidshimjs/qrcodejs,
      ./install_qrcode_ifile.sh -f qrcode.js
      ```
 
-   - **Embedded**: paste the library over the line `PASTE_QRCODE_JS_HERE` in the script (keep the heredoc markers intact) and run it without arguments:
+   - **Embedded**: run it without arguments:
 
      ```bash
      ./install_qrcode_ifile.sh
