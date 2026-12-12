@@ -4,6 +4,8 @@ An iRule for F5 BIG-IP APM that gives users single sign-on to a web application 
 
 The first time a user logs in to the application manually, the iRule stores the credentials in an **encrypted, device-bound cookie**. On later visits the iRule logs the user in automatically. The browser only ever sees one-time placeholders, never the real username and password.
 
+> **Tailored to PHP applications.** This iRule is written for a web page that handles its login with a classic PHP form and `session_start()`. It decides whether a login succeeded by looking for the PHP session cookie (`PHPSESSID`) in a `302` response. For any other authentication mechanism the iRule has to be changed before it will work. See [Other authentication mechanisms](#other-authentication-mechanisms).
+
 > **Read the security section before using this in production.** Storing credentials in a cookie, even an encrypted one, is a trade-off. See [Security model and limitations](#security-model-and-limitations).
 
 ---
@@ -122,7 +124,7 @@ The iRule never responds to a POST with a new form, so it cannot loop.
 - An access policy that results in an *allowed* session before the application is reached
 - An application whose login:
   - is a normal **HTML form POST** with `application/x-www-form-urlencoded`
-  - signals **success** with an HTTP 302 that sets a session cookie, and **failure** with something else (HTTP 200)
+  - is handled by **PHP with `session_start()`**: a successful login makes PHP send a session cookie (by default `PHPSESSID`) together with an HTTP 302, and a failed login returns something else (HTTP 200) without that cookie
   - has **no CSRF token or other per-page-load hidden field** that must be echoed (static hidden fields are fine, see [Adapting to your application](#adapting-to-your-application))
 
 ---
@@ -199,6 +201,29 @@ The iRule was written for an application with these characteristics. Check each 
 
 If your login form contains a hidden CSRF token or other per-page-load value, this iRule cannot replay it as written, because the F5 builds the form itself without fetching the real page first.
 
+### Other authentication mechanisms
+
+The iRule assumes a PHP application that starts a session with `session_start()`. In `HTTP_RESPONSE` it treats a login as successful when the response is a `302` **and** the response sets `PHPSESSID`:
+
+```tcl
+set ok [expr { [HTTP::status] == 302 && [HTTP::cookie exists PHPSESSID] }]
+```
+
+That line is the one place where the iRule "knows" what a successful login looks like. It is also what decides when a cookie is created and when it is deleted. If your application authenticates differently, this check and possibly more must change:
+
+| If your application... | What to change |
+|------------------------|----------------|
+| Uses PHP but a different session cookie name (`session_name()` or `session.name` in `php.ini`) | Replace `PHPSESSID` in the success check |
+| Uses another framework or language (ASP.NET, Java, Django, Node.js, ...) | Replace the success check with whatever that application does on success: a different cookie, a different status code or a redirect target (`Location` header). Success and failure must be distinguishable |
+| Also sends a session cookie on failed logins, or on the login page itself | Do not rely on the cookie alone. Check the redirect target (`HTTP::header value Location`) or another response property instead |
+| Returns `200` and signals success in the body | The iRule would need to collect and inspect the response (`HTTP::collect` in `HTTP_RESPONSE`) |
+| Posts the login as JSON (`application/json`) or as `multipart/form-data` | The body parsing in `HTTP_REQUEST_DATA`, the replacement of the real credentials, and the auto-submit form in `HTTP_REQUEST` all assume `application/x-www-form-urlencoded`. They would need to be rewritten |
+| Uses a CSRF token or another per-page-load value | Not supported as written. The iRule would have to fetch the login page first and copy the token |
+| Uses HTTP Basic authentication, NTLM, Kerberos, SAML, OIDC or client certificates | This iRule is not the right tool. Use APM's own SSO methods or the application's native integration instead |
+| Has a login URL that is different from the page that shows the form | Adjust the paths and methods in `HTTP_REQUEST` (and the form `action` of the replay form) |
+
+When you adapt the iRule, test the success check first. A wrong check makes the iRule either never create a cookie or delete it after every login.
+
 ---
 
 ## Testing
@@ -267,7 +292,7 @@ The `CRYPTO::` commands (`keygen`, `sign`, `hash`, `encrypt`, `decrypt`) differ 
 
 ## Compatibility
 
-Developed and tested on a standalone BIG-IP with LTM and APM, TMOS 17.x, with an application using a PHP session cookie.
+Developed and tested on a standalone BIG-IP with LTM and APM, TMOS 17.x, with a PHP application that uses `session_start()` and the default `PHPSESSID` cookie. Other authentication mechanisms have not been tested and require changes (see [Other authentication mechanisms](#other-authentication-mechanisms)).
 
 The iRule targets the Tcl version that iRules are based on: no `lassign`, no `URI::encode -noplus`. Use of `CRYPTO::` commands requires a TMOS version that supports them (they appeared in the 13.x line). Behaviour of `table` across TMMs and of `ACCESS::session data get -secure` should be verified on your own version.
 
