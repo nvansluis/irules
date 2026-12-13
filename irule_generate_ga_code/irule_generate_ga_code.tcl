@@ -1,10 +1,334 @@
+# ---------------------------------------------------------------
+# Pure-iRule QR encoder: byte mode, error correction M, versions 1-10,
+# fixed mask 0. Returns an inline SVG string, or "" if the text is too long
+# (limit: 213 bytes, which is ~139 characters of encoded account name).
+# Needs the tables that RULE_INIT builds below.
+# ---------------------------------------------------------------
+# --- BEGIN QR PROC ---
+proc qr_svg { text } {
+    set exp $static::qr_exp
+    set log $static::qr_log
+    set tlen [string length $text]
+
+    # Smallest version that fits: mode (4 bits) + count (8 or 16 bits) + data
+    set ver 0
+    for { set v 1 } { $v <= 10 } { incr v } {
+        set t   [lindex $static::qr_vt [expr { $v - 1 }]]
+        set cap [expr { [lindex $t 1] * [lindex $t 2] + [lindex $t 3] * [lindex $t 4] }]
+        set cc  [expr { $v < 10 ? 8 : 16 }]
+        if { 4 + $cc + 8 * $tlen <= 8 * $cap } {
+            set ver $v
+            break
+        }
+    }
+    if { $ver == 0 } {
+        return ""
+    }
+
+    # ---- bit stream: mode 0100, character count, data, terminator, padding
+    set bits "0100"
+    if { $cc == 8 } {
+        binary scan [binary format c $tlen] B8 lb
+    } else {
+        binary scan [binary format S $tlen] B16 lb
+    }
+    append bits $lb
+    binary scan $text B* db
+    append bits $db
+
+    set n [expr { 8 * $cap - [string length $bits] }]
+    if { $n > 4 } { set n 4 }
+    append bits [string repeat 0 $n]
+    set r [expr { [string length $bits] % 8 }]
+    if { $r } {
+        append bits [string repeat 0 [expr { 8 - $r }]]
+    }
+
+    set cw {}
+    set blen [string length $bits]
+    for { set i 0 } { $i < $blen } { incr i 8 } {
+        binary scan [binary format B8 [string range $bits $i [expr { $i + 7 }]]] c b
+        lappend cw [expr { $b & 0xFF }]
+    }
+    set pad 236
+    while { [llength $cw] < $cap } {
+        lappend cw $pad
+        set pad [expr { $pad ^ 253 }]
+    }
+
+    # ---- split into blocks and add Reed-Solomon error correction
+    set eccn [lindex $t 0]
+    set n1   [lindex $t 1]
+    set d1   [lindex $t 2]
+    set n2   [lindex $t 3]
+    set d2   [lindex $t 4]
+    set gen  [lindex $static::qr_gens [lsearch -exact $static::qr_gdeg $eccn]]
+
+    set dblocks {}
+    set eblocks {}
+    set pos 0
+    for { set b 0 } { $b < $n1 + $n2 } { incr b } {
+        set dl  [expr { $b < $n1 ? $d1 : $d2 }]
+        set blk [lrange $cw $pos [expr { $pos + $dl - 1 }]]
+        incr pos $dl
+
+        set res [split [string repeat 0 $eccn] ""]
+        foreach dv $blk {
+            set fac [expr { $dv ^ [lindex $res 0] }]
+            set res [concat [lrange $res 1 end] 0]
+            if { $fac } {
+                set lf [lindex $log $fac]
+                for { set j 0 } { $j < $eccn } { incr j } {
+                    lset res $j [expr { [lindex $res $j] ^ [lindex $exp [expr { [lindex $gen $j] + $lf }]] }]
+                }
+            }
+        }
+        lappend dblocks $blk
+        lappend eblocks $res
+    }
+
+    # ---- interleave data and error-correction codewords
+    set out {}
+    set maxd [expr { $d2 > $d1 ? $d2 : $d1 }]
+    for { set i 0 } { $i < $maxd } { incr i } {
+        foreach blk $dblocks {
+            if { $i < [llength $blk] } {
+                lappend out [lindex $blk $i]
+            }
+        }
+    }
+    for { set i 0 } { $i < $eccn } { incr i } {
+        foreach blk $eblocks {
+            lappend out [lindex $blk $i]
+        }
+    }
+
+    # ---- function patterns, collected as x y value triples
+    set N  [expr { 4 * $ver + 17 }]
+    set NN [expr { $N * $N }]
+    set m  [split [string repeat 0 $NN] ""]
+    set fn [split [string repeat 0 $NN] ""]
+    set fp {}
+
+    # timing patterns
+    for { set i 0 } { $i < $N } { incr i } {
+        set v [expr { ($i & 1) == 0 }]
+        lappend fp 6 $i $v $i 6 $v
+    }
+
+    # finder patterns including their separators
+    foreach { cx cy } [list 3 3 [expr { $N - 4 }] 3 3 [expr { $N - 4 }]] {
+        for { set dy -4 } { $dy <= 4 } { incr dy } {
+            for { set dx -4 } { $dx <= 4 } { incr dx } {
+                set x [expr { $cx + $dx }]
+                set y [expr { $cy + $dy }]
+                if { $x < 0 || $y < 0 || $x >= $N || $y >= $N } { continue }
+                set adx [expr { abs($dx) }]
+                set ady [expr { abs($dy) }]
+                set dist [expr { $adx > $ady ? $adx : $ady }]
+                lappend fp $x $y [expr { $dist != 2 && $dist != 4 }]
+            }
+        }
+    }
+
+    # alignment patterns
+    set ap   [lindex $static::qr_ap [expr { $ver - 1 }]]
+    set na   [llength $ap]
+    for { set a 0 } { $a < $na } { incr a } {
+        for { set c 0 } { $c < $na } { incr c } {
+            if { ($a == 0 && $c == 0) || ($a == 0 && $c == $na - 1) || ($a == $na - 1 && $c == 0) } { continue }
+            set cx [lindex $ap $a]
+            set cy [lindex $ap $c]
+            for { set dy -2 } { $dy <= 2 } { incr dy } {
+                for { set dx -2 } { $dx <= 2 } { incr dx } {
+                    set adx [expr { abs($dx) }]
+                    set ady [expr { abs($dy) }]
+                    set dist [expr { $adx > $ady ? $adx : $ady }]
+                    lappend fp [expr { $cx + $dx }] [expr { $cy + $dy }] [expr { $dist != 1 }]
+                }
+            }
+        }
+    }
+
+    # format information: EC level M + mask 0 is always 0x5412
+    set fb 0x5412
+    for { set i 0 } { $i < 15 } { incr i } {
+        set bit [expr { ($fb >> $i) & 1 }]
+        if { $i < 6 } {
+            lappend fp 8 $i $bit
+        } elseif { $i == 6 } {
+            lappend fp 8 7 $bit
+        } elseif { $i == 7 } {
+            lappend fp 8 8 $bit
+        } elseif { $i == 8 } {
+            lappend fp 7 8 $bit
+        } else {
+            lappend fp [expr { 14 - $i }] 8 $bit
+        }
+        if { $i < 8 } {
+            lappend fp [expr { $N - 1 - $i }] 8 $bit
+        } else {
+            lappend fp 8 [expr { $N - 15 + $i }] $bit
+        }
+    }
+    lappend fp 8 [expr { $N - 8 }] 1
+
+    # version information (version 7 and up)
+    if { $ver >= 7 } {
+        set rem $ver
+        for { set i 0 } { $i < 12 } { incr i } {
+            set rem [expr { ($rem << 1) ^ (($rem >> 11) * 0x1F25) }]
+        }
+        set vb [expr { ($ver << 12) | $rem }]
+        for { set i 0 } { $i < 18 } { incr i } {
+            set bit [expr { ($vb >> $i) & 1 }]
+            set a [expr { $N - 11 + $i % 3 }]
+            set c [expr { $i / 3 }]
+            lappend fp $a $c $bit $c $a $bit
+        }
+    }
+
+    foreach { x y v } $fp {
+        set i [expr { $y * $N + $x }]
+        lset m  $i $v
+        lset fn $i 1
+    }
+
+    # ---- place the data bits in the zigzag order, with mask 0 applied
+    set total [expr { [llength $out] * 8 }]
+    set k 0
+    for { set right [expr { $N - 1 }] } { $right >= 1 } { incr right -2 } {
+        if { $right == 6 } { set right 5 }
+        set up [expr { (($right + 1) & 2) == 0 }]
+        for { set vert 0 } { $vert < $N } { incr vert } {
+            set y [expr { $up ? $N - 1 - $vert : $vert }]
+            for { set j 0 } { $j < 2 } { incr j } {
+                set x [expr { $right - $j }]
+                set i [expr { $y * $N + $x }]
+                if { ![lindex $fn $i] } {
+                    set bit 0
+                    if { $k < $total } {
+                        set bit [expr { ([lindex $out [expr { $k >> 3 }]] >> (7 - ($k & 7))) & 1 }]
+                        incr k
+                    }
+                    if { (($x + $y) & 1) == 0 } {
+                        set bit [expr { $bit ^ 1 }]
+                    }
+                    lset m $i $bit
+                }
+            }
+        }
+    }
+
+    # ---- SVG: one path, horizontal runs of dark modules, 4 module quiet zone
+    set q  4
+    set sz [expr { $N + 2 * $q }]
+    set d  ""
+    for { set y 0 } { $y < $N } { incr y } {
+        set x 0
+        while { $x < $N } {
+            if { [lindex $m [expr { $y * $N + $x }]] } {
+                set s $x
+                while { $x < $N && [lindex $m [expr { $y * $N + $x }]] } {
+                    incr x
+                }
+                set w [expr { $x - $s }]
+                append d "M[expr { $s + $q }] [expr { $y + $q }]h${w}v1h-${w}z"
+            } else {
+                incr x
+            }
+        }
+    }
+    # 5 px per module keeps the edges crisp
+    set px [expr { $sz * 5 }]
+    return "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$px\" height=\"$px\" viewBox=\"0 0 $sz $sz\" shape-rendering=\"crispEdges\" role=\"img\" aria-label=\"QR code\"><rect width=\"$sz\" height=\"$sz\" fill=\"#fff\"/><path fill=\"#000\" d=\"$d\"/></svg>"
+}
+# --- END QR PROC ---
+
 when RULE_INIT {
     set static::ga_issuer     "F5 Networks"
     set static::ga_b32        "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
     set static::ga_secret_len 10
 
-    # Minified qrcode.js (davidshimjs/qrcodejs, MIT).
-    set static::ga_qrcode_js [ifile get /Common/qrcode.js]
+    # ---------------------------------------------------------------
+    # Tables for qr_svg
+    # ---------------------------------------------------------------
+    # --- BEGIN QR INIT ---
+    # GF(256) exp/log tables (primitive polynomial 0x11D)
+    set qr_exp {}
+    set qr_log [split [string repeat 0 256] ""]
+    set x 1
+    for { set i 0 } { $i < 255 } { incr i } {
+        lappend qr_exp $x
+        lset qr_log $x $i
+        set x [expr { $x << 1 }]
+        if { $x & 0x100 } {
+            set x [expr { $x ^ 0x11D }]
+        }
+    }
+    for { set i 255 } { $i < 512 } { incr i } {
+        lappend qr_exp [lindex $qr_exp [expr { $i - 255 }]]
+    }
+
+    # Reed-Solomon generator polynomials, stored as logs of the coefficients
+    # (the leading 1 is left out)
+    set qr_gdeg { 10 16 18 22 24 26 }
+    set qr_gens {}
+    foreach deg $qr_gdeg {
+        set g { 1 }
+        for { set d 0 } { $d < $deg } { incr d } {
+            set ng [split [string repeat 0 [expr { [llength $g] + 1 }]] ""]
+            set j 0
+            foreach c $g {
+                lset ng $j [expr { [lindex $ng $j] ^ $c }]
+                if { $c } {
+                    set k [expr { $j + 1 }]
+                    lset ng $k [expr { [lindex $ng $k] ^ [lindex $qr_exp [expr { [lindex $qr_log $c] + $d }]] }]
+                }
+                incr j
+            }
+            set g $ng
+        }
+        set lg {}
+        foreach c [lrange $g 1 end] {
+            lappend lg [lindex $qr_log $c]
+        }
+        lappend qr_gens $lg
+    }
+
+    set static::qr_exp  $qr_exp
+    set static::qr_log  $qr_log
+    set static::qr_gdeg $qr_gdeg
+    set static::qr_gens $qr_gens
+
+    # Level M block layout per version 1-10:
+    # { ecc-per-block  blocks-1  data-per-block-1  blocks-2  data-per-block-2 }
+    set static::qr_vt {
+        {10 1 16 0 0}
+        {16 1 28 0 0}
+        {26 1 44 0 0}
+        {18 2 32 0 0}
+        {24 2 43 0 0}
+        {16 4 27 0 0}
+        {18 4 31 0 0}
+        {22 2 38 2 39}
+        {22 3 36 2 37}
+        {26 4 43 1 44}
+    }
+    # Alignment pattern centre coordinates per version 1-10
+    set static::qr_ap {
+        {}
+        {6 18}
+        {6 22}
+        {6 26}
+        {6 30}
+        {6 34}
+        {6 22 38}
+        {6 24 42}
+        {6 26 46}
+        {6 28 50}
+    }
+    # --- END QR INIT ---
 
     # ---------------------------------------------------------------
     # Shared dark theme
@@ -118,7 +442,8 @@ button.secondary:hover, .btn.secondary:hover { background: #21262d; }
 .locked .mask { font: 22px/1.2 ui-monospace, Menlo, Consolas, monospace; letter-spacing: 2px; color: #565f6b; }
 .locked p { margin: 10px 0 0; color: var(--muted); font-size: 13px; }
 .qr-wrap { display: flex; justify-content: center; margin-bottom: 16px; }
-#qrcode { background: #fff; padding: 10px; border-radius: 10px; line-height: 0; }
+#qrcode { background: #fff; border-radius: 10px; overflow: hidden; line-height: 0; max-width: 100%; }
+#qrcode svg { display: block; max-width: 100%; height: auto; }
 .key {
   padding: 12px;
   background: var(--field);
@@ -189,7 +514,9 @@ button.secondary:hover, .btn.secondary:hover { background: #21262d; }
 </html>}
 
     # ---------------------------------------------------------------
-    # Result page (key and QR are hidden until the user asks for them)
+    # Result page (key and QR are hidden until the user asks for them).
+    # The QR code is an inline SVG kept in a <template>, so it only
+    # enters the DOM while the key is revealed.
     # ---------------------------------------------------------------
     set result {<!DOCTYPE html>
 <html lang="en">
@@ -199,7 +526,6 @@ button.secondary:hover, .btn.secondary:hover { background: #21262d; }
 <meta name="robots" content="noindex, nofollow">
 <title>Authenticator key</title>
 <style>@@CSS@@</style>
-<script src="/ga_qrcode.js"></script>
 </head>
 <body>
   <div class="card">
@@ -208,7 +534,7 @@ button.secondary:hover, .btn.secondary:hover { background: #21262d; }
 
     <div class="account"><span>Account</span>@@LABEL@@</div>
 
-    <div id="secret-box" data-otp="@@OTP@@" data-key="@@KEY@@">
+    <div id="secret-box" data-key="@@KEY@@">
       <div id="locked" class="locked">
         <div class="mask">&bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull;</div>
         <p>The QR code and key are hidden. Make sure nobody is looking over your shoulder before you reveal them.</p>
@@ -218,6 +544,7 @@ button.secondary:hover, .btn.secondary:hover { background: #21262d; }
         <div class="key" id="key"></div>
       </div>
     </div>
+    <template id="qrtpl">@@QR@@</template>
 
     <div class="stack">
       <button type="button" id="toggle">Show key</button>
@@ -231,8 +558,8 @@ button.secondary:hover, .btn.secondary:hover { background: #21262d; }
 <script>
 (function () {
   var box = document.getElementById('secret-box');
-  var otp = box.getAttribute('data-otp');
   var key = box.getAttribute('data-key');
+  var tpl = document.getElementById('qrtpl');
   var locked = document.getElementById('locked');
   var shown = document.getElementById('revealed');
   var toggle = document.getElementById('toggle');
@@ -253,7 +580,7 @@ button.secondary:hover, .btn.secondary:hover { background: #21262d; }
   }
 
   function show() {
-    new QRCode(qr, { text: otp, width: 200, height: 200, correctLevel: QRCode.CorrectLevel.M });
+    qr.innerHTML = tpl.innerHTML;
     keyEl.textContent = key.match(/.{1,4}/g).join(' ');
     locked.hidden = true;
     shown.hidden = false;
@@ -282,12 +609,6 @@ button.secondary:hover, .btn.secondary:hover { background: #21262d; }
 
 when HTTP_REQUEST {
     switch -exact -- [HTTP::path] {
-        "/ga_qrcode.js" {
-            HTTP::respond 200 content $static::ga_qrcode_js \
-                Content-Type "application/javascript" \
-                Cache-Control "public, max-age=86400"
-            return
-        }
         "/ga_create" {
             HTTP::respond 200 content $static::ga_form_html \
                 Content-Type "text/html; charset=utf-8" \
@@ -336,14 +657,27 @@ when HTTP_REQUEST {
             }
 
             set issuer [URI::encode $static::ga_issuer]
-            set otp    "otpauth://totp/${issuer}:[URI::encode $account]?secret=${b32}&issuer=${issuer}"
+            # the account in the QR code includes the domain (user@domain)
+            set otp_account $account
+            if { $domain ne "" } {
+                append otp_account "@${domain}"
+            }
+            set otp    "otpauth://totp/${issuer}:[URI::encode $otp_account]?secret=${b32}&issuer=${issuer}"
             set otp    [string map {' %27} $otp]
+
+            # QR code as inline SVG (raw otpauth URI, not HTML-escaped)
+            set svg [call qr_svg $otp]
+            if { $svg eq "" } {
+                HTTP::respond 400 content "Account name is too long for a QR code." \
+                    Content-Type "text/plain; charset=utf-8" \
+                    Cache-Control "no-store"
+                return
+            }
 
             # HTML-escape everything that ends up in the page
             set esc {& &amp; < &lt; > &gt; \" &quot; ' '}
             set safe_account [string map $esc $account]
             set safe_domain  [string map $esc $domain]
-            set safe_otp     [string map $esc $otp]
 
             set label $safe_account
             if { $safe_domain ne "" } {
@@ -352,8 +686,8 @@ when HTTP_REQUEST {
 
             set resp [string map [list \
                 @@LABEL@@ $label \
-                @@OTP@@   $safe_otp \
-                @@KEY@@   $b32] $static::ga_result_html]
+                @@KEY@@   $b32 \
+                @@QR@@    $svg] $static::ga_result_html]
 
             HTTP::respond 200 content $resp \
                 Content-Type "text/html; charset=utf-8" \
