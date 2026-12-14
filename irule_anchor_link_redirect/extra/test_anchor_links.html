@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anchor Link Redirect test page</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+  h2 { margin-top: 2rem; border-bottom: 1px solid #ccc; }
+  code { background: #f2f2f2; padding: 0 .25rem; border-radius: 3px; }
+  li { margin: .35rem 0; }
+  .expect { font-size: .85rem; color: #555; }
+  .yes::before { content: "reported: "; color: #070; font-weight: 600; font-size: .85rem; }
+  .no::before { content: "not reported: "; color: #a00; font-weight: 600; font-size: .85rem; }
+  section.target { background: #fff8d6; }
+  #last { position: sticky; bottom: 0; background: #eef; padding: .5rem 1rem; margin-top: 2rem; font-size: .85rem; }
+</style>
+</head>
+<body>
+
+<h1>Anchor Link Redirect test page</h1>
+<p>
+  Serve this page through a virtual server with the <code>irule_anchor_link_redirect.tcl</code> iRule.
+  Click the links below and check <code>/var/log/ltm</code> (or the report page in <code>redirect</code> mode).
+  The label in front of each link says whether the iRule should report the click.
+</p>
+
+<h2>1. In-page anchors</h2>
+<ul>
+  <li class="yes"><a href="#section-a">Jump to section A (same page, bare fragment)</a></li>
+  <li class="yes"><a href="#section-b">Jump to section B</a></li>
+  <li class="yes"><a href="test_anchor_links.html#section-c">Same file with file name and fragment</a></li>
+  <li class="yes"><a href="#does-not-exist">Fragment that does not exist</a></li>
+</ul>
+
+<h2>2. Other pages and absolute URLs</h2>
+<ul>
+  <li class="yes"><a href="/docs/manual.html#installation">Absolute path with fragment</a></li>
+  <li class="yes"><a href="../other/page.html#top">Relative path with fragment</a></li>
+  <li class="yes"><a href="https://example.com/page#section">https://example.com/page#section</a></li>
+  <li class="yes"><a href="https://example.com:8443/app/#/dashboard/overview">Single-page-app style route (#/dashboard/overview)</a></li>
+  <li class="yes"><a href="https://example.com/search?q=f5&amp;lang=en#results">Query string and fragment</a></li>
+</ul>
+
+<h2>3. Tricky characters</h2>
+<ul>
+  <li class="yes"><a href="https://example.com/p%C3%A9?x=1#caf%C3%A9">Percent-encoded UTF-8 (caf%C3%A9)</a></li>
+  <li class="yes"><a href="https://example.com/ünïcödé#sëctïon">Raw non-ASCII characters in path and fragment</a></li>
+  <li class="yes"><a href="https://example.com/a+b/c?d=e/f#plus+slash/equals=">Plus, slash and equals signs (Base64 edge cases)</a></li>
+  <li class="yes"><a href="https://example.com/?a=1&amp;b=%3Cscript%3Ealert(1)%3C/script%3E#%22%3E%3Cb%3Ebold%3C/b%3E">Encoded HTML characters (XSS check for redirect mode)</a></li>
+  <li class="yes"><a href="https://example.com/very/long/path/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#long-fragment">Long URL</a></li>
+</ul>
+
+<h2>4. Click variations</h2>
+<ul>
+  <li class="yes"><a href="#section-a"><strong>Bold text</strong> and <em>emphasis</em> inside the link (click on the child element)</a></li>
+  <li class="yes"><a href="#section-b"><span style="padding:.2rem .6rem;border:1px solid #999;">Span styled as a button</span></a></li>
+  <li class="yes"><a href="https://example.com/new-tab#tab" target="_blank" rel="noopener">Opens in a new tab (target=_blank)</a></li>
+  <li class="yes"><a href="https://example.com/ctrl#try">Try Ctrl/Cmd/Shift-click or a middle click on this link</a></li>
+</ul>
+
+<h2>5. Dynamically added links</h2>
+<p>Links added after page load must work too.</p>
+<ul id="dynamic">
+  <li class="yes"><a href="#" id="add">Add a new link with a fragment</a> (the "#" alone is ignored, see section 6, but the added link is reported)</li>
+</ul>
+
+<h2>6. Controls (should NOT be reported)</h2>
+<ul>
+  <li class="no"><a href="https://example.com/no-fragment">Link without a fragment</a></li>
+  <li class="no"><a href="/plain/page.html?x=1">Relative link without a fragment</a></li>
+  <li class="no"><a href="#">Bare "#" (JavaScript button style)</a></li>
+  <li class="no"><a href="mailto:test@example.com#subject">mailto link with a hash sign</a></li>
+  <li class="no"><a href="javascript:void(0)">javascript: link</a></li>
+  <li class="no"><a>Anchor without href</a></li>
+  <li class="no"><span>Text that mentions https://example.com/#nothing but is not a link</span></li>
+</ul>
+
+<h2>Targets for the in-page anchors</h2>
+<section id="section-a" class="target"><h3>Section A</h3><p>You jumped to section A. Use the browser back button to return.</p></section>
+<div style="height:60vh"></div>
+<section id="section-b" class="target"><h3>Section B</h3><p>You jumped to section B.</p></section>
+<div style="height:60vh"></div>
+<section id="section-c" class="target"><h3>Section C</h3><p>You jumped to section C.</p></section>
+<div style="height:30vh"></div>
+
+<div id="last">Last click on a link with a fragment (local view only): <span id="last-value">none yet</span></div>
+
+<script>
+  // Local helper: show what was clicked and add a dynamic link. This is separate from the iRule script.
+  document.getElementById("add").addEventListener("click", function (e) {
+    e.preventDefault();
+    var n = document.querySelectorAll("#dynamic .added").length + 1;
+    var li = document.createElement("li");
+    li.className = "yes added";
+    var a = document.createElement("a");
+    a.href = "https://example.com/dynamic/" + n + "#added-" + n;
+    a.textContent = "Dynamically added link " + n + " (#added-" + n + ")";
+    li.appendChild(a);
+    document.getElementById("dynamic").appendChild(li);
+  });
+  document.addEventListener("click", function (e) {
+    var a = e.target.closest && e.target.closest("a[href]");
+    if (a && a.hash) { document.getElementById("last-value").textContent = a.href; }
+  }, true);
+</script>
+</body>
+</html>
