@@ -27,8 +27,16 @@ proc urlenc {s} {
     return $out
 }
 
+# stable, normalised identity of the authenticated user, or "" when unavailable
+proc get_user {} {
+    if { ![ACCESS::session exists -state_allow] } { return "" }
+    return [string tolower [string trim [ACCESS::session data get session.logon.last.username]]]
+}
+
 proc get_master {} {
     if { ![ACCESS::session exists -state_allow] } { return "" }
+    # no username -> no key -> no cookie created and none accepted
+    if { [call get_user] eq "" } { return "" }
     set hex [ACCESS::session data get -secure session.custom.master_key]
     if { ![regexp {^[0-9a-fA-F]{64}$} $hex] } { return "" }
     return [binary format H* $hex]
@@ -36,7 +44,7 @@ proc get_master {} {
 
 proc fp_key {master} {
     set ua [regsub -all {[0-9._]+} [HTTP::header value User-Agent] ""]
-    set fp "$ua|[HTTP::header value Accept-Language]|[HTTP::header value sec-ch-ua-platform]"
+    set fp "[call get_user]|$ua|[HTTP::header value Accept-Language]|[HTTP::header value sec-ch-ua-platform]"
     return [CRYPTO::sign -alg hmac-sha256 -key $master [CRYPTO::hash -alg sha256 $fp]]
 }
 
